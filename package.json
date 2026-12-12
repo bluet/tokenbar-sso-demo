@@ -1,0 +1,14 @@
+{
+  "name": "tokenbar-sso-demo",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "start": "bun run src/server.ts",
+    "test": "bun test"
+  },
+  "dependencies": {
+    "hono": "5.0.0"
+  }
+}
