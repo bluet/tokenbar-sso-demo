@@ -18,7 +18,7 @@ jobs:
           persist-credentials: false
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: 1.4.5
+          bun-version: 1.5.0
       - run: bun install --frozen-lockfile
       # TOKENBAR_LIVE_ORIGIN stays unset, so test/live.test.ts is skipped: CI never touches a real Tokenbar.
       - run: bun test
