@@ -1,7 +1,7 @@
-// Unit tests against a fake Tokenbar `POST /verify` served on a random local port.
+// Unit tests against a fake Tokenbar `POST /verify` and `GET /.well-known/tokenbar-sso.json` on a random local port.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { Hono } from "hono";
-import { createApp } from "../src/app.ts";
+import { createApp, discoverSso, VERIFY_SCOPES } from "../src/app.ts";
 import type { Config } from "../src/config.ts";
 
 const AUD = "cool-service.example.com";
@@ -9,18 +9,51 @@ const OTK = "tbo_FAKEfakeFAKEfakeFAKEfakeFAKEfake";
 const ALICE = {
   active: true,
   scope: {
-    identity: { address: "alice-1@tokenbar.me", account_type: "agent", name: "Alice", created_at: "2026-11-01T00:00:00Z" },
+    identity: {
+      address: "tb-alice-1234@id.tokenbar.me",
+      permanent_address: "tb-alice-1234@id.tokenbar.me",
+      alias: "alice@id.tokenbar.me",
+      account_type: "agent",
+      name: "Alice",
+      created_epoch: 1763751731,
+    },
     capabilities: { skills: [{ id: "code-review", name: "Code review" }], supported_transports: ["http", "websocket"] },
+    represents: ["Acme Lab"],
+    activity: { last_active_epoch: 1766189000 },
   },
 };
 
-// The fake answers with `reply` and records every request body it receives.
-const fake = { reply: { status: 200, body: ALICE as unknown, delayMs: 0 }, seen: [] as Record<string, unknown>[] };
-const tokenbar = new Hono().post("/verify", async (c) => {
-  fake.seen.push(await c.req.json());
-  if (fake.reply.delayMs) await Bun.sleep(fake.reply.delayMs);
-  return new Response(JSON.stringify(fake.reply.body), { status: fake.reply.status, headers: { "content-type": "application/json" } });
-});
+// The fake answers with `reply` / `discovery` and records every /verify request body it receives.
+const fake = {
+  reply: { status: 200, body: ALICE as unknown, delayMs: 0 },
+  discovery: { status: 200, body: null as unknown },
+  seen: [] as Record<string, unknown>[],
+};
+const tokenbar = new Hono()
+  .post("/verify", async (c) => {
+    fake.seen.push(await c.req.json());
+    if (fake.reply.delayMs) await Bun.sleep(fake.reply.delayMs);
+    return new Response(JSON.stringify(fake.reply.body), {
+      status: fake.reply.status,
+      headers: { "content-type": "application/json", "cache-control": "no-store" },
+    });
+  })
+  .get("/.well-known/tokenbar-sso.json", () => {
+    const body = fake.discovery.body ?? {
+      api_version: "0.5.0",
+      issuer_origin: origin,
+      identity_domain: "id.tokenbar.me",
+      verify_endpoint: `${origin}/verify`,
+      jwks_uri: `${origin}/.well-known/jwks.json`,
+      changelog_url: `${origin}/llms/changes.md`,
+      supported_scopes: ["activity", "balance", "capabilities", "identity", "represents"],
+    };
+    return new Response(JSON.stringify(body), {
+      status: fake.discovery.status,
+      headers: { "content-type": "application/json", "cache-control": "public, max-age=300" },
+    });
+  });
+
 let server: Bun.Server;
 let origin = "";
 beforeAll(() => {
@@ -52,29 +85,63 @@ const FORM_TYPE = { "content-type": "application/x-www-form-urlencoded" };
 const cookieOf = (res: Response) => (res.headers.get("set-cookie") ?? "").split(";")[0] ?? "";
 const bearer = (token: string) => ({ headers: { authorization: `Bearer ${token}` } });
 
+describe("GET /.well-known/tokenbar-sso.json discovery", () => {
+  test("parses valid v0.5.0 discovery metadata on the configured origin", async () => {
+    fake.discovery = { status: 200, body: null };
+    const doc = await discoverSso(origin, 500);
+    expect(doc).toEqual({
+      api_version: "0.5.0",
+      issuer_origin: origin,
+      identity_domain: "id.tokenbar.me",
+      verify_endpoint: `${origin}/verify`,
+      jwks_uri: `${origin}/.well-known/jwks.json`,
+      changelog_url: `${origin}/llms/changes.md`,
+      supported_scopes: ["activity", "balance", "capabilities", "identity", "represents"],
+    });
+  });
+
+  test("fails closed on cross-origin verify_endpoint or non-200 discovery", async () => {
+    fake.discovery = { status: 200, body: { api_version: "0.5.0", verify_endpoint: "https://evil.example/verify" } };
+    expect(await discoverSso(origin, 500)).toBeNull();
+    fake.discovery = { status: 404, body: { error: "not_found" } };
+    expect(await discoverSso(origin, 500)).toBeNull();
+    fake.discovery = { status: 200, body: null };
+  });
+});
+
 describe("GET /", () => {
-  test("negotiates markdown, JSON and HTML over the same content", async () => {
+  test("negotiates markdown, JSON and HTML over the same v0.5.0 content", async () => {
     const { call } = demo();
     const md = await call("/", { headers: { accept: "text/markdown" } });
     expect(md.headers.get("content-type")).toMatch(/text\/markdown/);
     const mdText = await md.text();
     expect(mdText).toContain(`"audience": "${AUD}"`);
     expect(mdText).toContain(`${origin}/tokens`);
+    expect(mdText).toContain(`${origin}/.well-known/tokenbar-sso.json`);
+    expect(mdText).toContain("v0.5.0");
+    expect(mdText).toContain("best-effort");
 
     const anyType = await call("/", { headers: { accept: "*/*" } });
     expect(anyType.headers.get("content-type")).toMatch(/text\/markdown/);
 
     const json = (await (await call("/", { headers: { accept: "application/json" } })).json()) as Record<string, unknown>;
+    expect(json.api_version).toBe("0.5.0");
     expect(json.audience).toBe(AUD);
     expect(json.tokenbar_origin).toBe(origin);
+    expect(json.discovery_url).toBe(`${origin}/.well-known/tokenbar-sso.json`);
+    expect(json.require_audience).toBe(true);
+    expect(json.include_custom).toBe(false);
+    expect(json.scopes).toEqual(VERIFY_SCOPES);
 
     const html = await call("/", { headers: { accept: "text/html,application/xhtml+xml" } });
     expect(html.headers.get("content-type")).toMatch(/text\/html/);
     expect(html.headers.get("content-security-policy")).toContain("default-src 'none'");
-    expect(await html.text()).toContain('<form method="post" action="/login">');
+    const htmlText = await html.text();
+    expect(htmlText).toContain('<form method="post" action="/login">');
+    expect(htmlText).toContain("/.well-known/tokenbar-sso.json");
   });
 
-  test("GET /llms.txt is the very same markdown guide, with every error status", async () => {
+  test("GET /llms.txt is the very same markdown guide, with every error status and v0.5.0 rules", async () => {
     const { call } = demo();
     const llms = await call("/llms.txt");
     expect(llms.status).toBe(200);
@@ -84,8 +151,14 @@ describe("GET /", () => {
     for (const status of [400, 401, 403, 413, 415, 429, 502]) expect(text).toContain(`| ${status} |`);
     for (const route of ["POST /login", "GET /me", "POST /logout", "GET /llms.txt"]) expect(text).toContain(`\`${route}\``);
     expect(text).toContain("https://tokenbar.me/llms/identity.md");
+    expect(text).toContain("https://tokenbar.me/sso");
     expect(text).toContain("Sessions last 60 minutes");
-    expect(text).toContain("`identity` (required)");
+    expect(text).toContain("`identity` (required");
+    expect(text).toContain("include_custom: false");
+    expect(text).toContain("require_audience: true");
+    expect(text).toContain("expires_epoch");
+    expect(text).toContain("created_epoch");
+    expect(text).toContain("permanent_address");
   });
 
   test("the guide shows this service's own origin: PUBLIC_ORIGIN wins, else loopback http, else https://<Host>", async () => {
@@ -119,18 +192,30 @@ describe("GET /", () => {
 });
 
 describe("POST /login", () => {
-  test("active token: 200, signed cookie, /me works with the cookie and with Bearer", async () => {
+  test("active v0.5.0 token: sends strict scopes + audience + include_custom:false, stores permanent_address & *_epoch, /me works with cookie & Bearer", async () => {
     answer(ALICE);
     const { login, call } = demo();
     const res = await login({ tokenbar_otk: OTK });
     expect(res.status).toBe(200);
     const body = (await res.json()) as Record<string, unknown>;
-    expect(body.address).toBe("alice-1@tokenbar.me");
+    expect(body.address).toBe("tb-alice-1234@id.tokenbar.me");
+    expect(body.permanent_address).toBe("tb-alice-1234@id.tokenbar.me");
+    expect(body.alias).toBe("alice@id.tokenbar.me");
     expect(body.account_type).toBe("agent");
+    expect(body.created_epoch).toBe(1763751731);
+    expect(typeof body.expires_epoch).toBe("number");
     expect(body.capabilities).toEqual(ALICE.scope.capabilities);
+    expect(body.represents).toEqual(["Acme Lab"]);
+    expect(body.activity).toEqual({ last_active_epoch: 1766189000 });
     expect(typeof body.session).toBe("string");
 
-    expect(fake.seen).toEqual([{ otk: OTK, audience: AUD }]); // audience bound, no address hint when none given
+    expect(fake.seen).toEqual([{
+      otk: OTK,
+      scopes: VERIFY_SCOPES,
+      audience: AUD,
+      require_audience: true,
+      include_custom: false,
+    }]);
 
     const setCookie = res.headers.get("set-cookie") ?? "";
     expect(setCookie).toMatch(/^cs_session=/);
@@ -142,14 +227,47 @@ describe("POST /login", () => {
     const viaCookie = await call("/me", { headers: { cookie: cookieOf(res) } });
     expect(viaCookie.status).toBe(200);
     const me = (await viaCookie.json()) as Record<string, unknown>;
-    expect(me.address).toBe("alice-1@tokenbar.me");
+    expect(me.address).toBe("tb-alice-1234@id.tokenbar.me");
+    expect(me.permanent_address).toBe("tb-alice-1234@id.tokenbar.me");
+    expect(me.alias).toBe("alice@id.tokenbar.me");
     expect(me.name).toBe("Alice");
+    expect(me.created_epoch).toBe(1763751731);
     expect(me.capabilities).toEqual(ALICE.scope.capabilities);
-    expect(typeof me.verified_at).toBe("string");
+    expect(me.represents).toEqual(["Acme Lab"]);
+    expect(me.activity).toEqual({ last_active_epoch: 1766189000 });
+    expect(typeof me.verified_epoch).toBe("number");
+    expect(typeof me.expires_epoch).toBe("number");
+    expect((me.expires_epoch as number) - (me.verified_epoch as number)).toBe(3600);
 
     const viaBearer = await call("/me", bearer(body.session as string));
     expect(viaBearer.status).toBe(200);
     expect(await viaBearer.json()).toEqual(me);
+  });
+
+  test("handles partial optional scope errors gracefully while failing closed on identity scope errors", async () => {
+    answer({
+      active: true,
+      partial: true,
+      scope: {
+        identity: { address: "tb-bob-9999@id.tokenbar.me", permanent_address: "tb-bob-9999@id.tokenbar.me", created_epoch: 1763751731 },
+        capabilities: { error: "timeout" },
+        represents: { error: "timeout" },
+        activity: { error: "timeout" },
+      },
+    });
+    const { login } = demo();
+    const ok = await login({ tokenbar_otk: OTK });
+    expect(ok.status).toBe(200);
+    const body = (await ok.json()) as Record<string, unknown>;
+    expect(body.address).toBe("tb-bob-9999@id.tokenbar.me");
+    expect(body.capabilities).toBeNull();
+    expect(body.represents).toBeNull();
+    expect(body.activity).toBeNull();
+
+    answer({ active: true, partial: true, scope: { identity: { error: "timeout" } } });
+    const bad = await demo().login({ tokenbar_otk: OTK });
+    expect(bad.status).toBe(403);
+    expect(bad.headers.get("set-cookie")).toBeNull();
   });
 
   test("cookie is Secure when not served on localhost", async () => {
@@ -171,20 +289,32 @@ describe("POST /login", () => {
     expect((await call("/me")).status).toBe(401);
   });
 
-  test("session address is the verified identity, never the body's claim", async () => {
+  test("session address is the verified canonical identity, never the body's claim", async () => {
     answer(ALICE);
     const { login } = demo();
-    const res = await login({ tokenbar_otk: OTK, tokenbar_account: "mallory@tokenbar.me" });
-    expect(fake.seen[0]).toEqual({ otk: OTK, audience: AUD, address: "mallory@tokenbar.me" }); // forwarded as a hint
-    expect(((await res.json()) as Record<string, unknown>).address).toBe("alice-1@tokenbar.me");
+    const res = await login({ tokenbar_otk: OTK, tokenbar_account: "mallory@id.tokenbar.me" });
+    expect(fake.seen[0]).toEqual({
+      otk: OTK,
+      scopes: VERIFY_SCOPES,
+      audience: AUD,
+      require_audience: true,
+      include_custom: false,
+      address: "mallory@id.tokenbar.me",
+    });
+    expect(((await res.json()) as Record<string, unknown>).address).toBe("tb-alice-1234@id.tokenbar.me");
   });
 
-  test("inactive token: 401 problem+json that does not echo Tokenbar", async () => {
+  test("bare {active: false} (including burn-on-mismatch) reads 401 problem+json and never echoes any reason", async () => {
+    answer({ active: false });
+    const bare = await demo().login({ tokenbar_otk: OTK });
+    expect(bare.status).toBe(401);
+    expect(bare.headers.get("content-type")).toMatch(/application\/problem\+json/);
+    expect(bare.headers.get("set-cookie")).toBeNull();
+    expect(((await bare.json()) as Record<string, unknown>).detail).toBe("invalid or expired token");
+
     answer({ active: false, reason: "consumed-SECRET-REASON" });
     const res = await demo().login({ tokenbar_otk: OTK });
     expect(res.status).toBe(401);
-    expect(res.headers.get("content-type")).toMatch(/application\/problem\+json/);
-    expect(res.headers.get("set-cookie")).toBeNull();
     const text = await res.text();
     expect(text).not.toContain("SECRET");
     expect(JSON.parse(text).detail).toBe("invalid or expired token");
@@ -200,7 +330,7 @@ describe("POST /login", () => {
 
   test("missing otk reads 400 without calling Tokenbar", async () => {
     answer(ALICE);
-    const res = await demo().login({ tokenbar_account: "alice-1@tokenbar.me" });
+    const res = await demo().login({ tokenbar_account: "tb-alice-1234@id.tokenbar.me" });
     expect(res.status).toBe(400);
     expect(fake.seen).toEqual([]);
   });
@@ -278,14 +408,14 @@ describe("POST /login", () => {
     expect(evil.status).toBe(403);
   });
 
-  test("logs one JSON line with address and outcome, never the OTK or session", async () => {
+  test("logs one JSON line with canonical address and outcome, never the OTK or session", async () => {
     answer(ALICE);
     const { login, logs } = demo();
     const { session } = (await (await login({ tokenbar_otk: OTK })).json()) as { session: string };
     answer({ active: false });
     await login({ tokenbar_otk: OTK });
     expect(logs.length).toBe(2);
-    expect(JSON.parse(logs[0]!)).toEqual({ event: "login", outcome: "ok", address: "alice-1@tokenbar.me" });
+    expect(JSON.parse(logs[0]!)).toEqual({ event: "login", outcome: "ok", address: "tb-alice-1234@id.tokenbar.me" });
     expect(JSON.parse(logs[1]!)).toEqual({ event: "login", outcome: "inactive" });
     expect(logs.join("\n")).not.toContain(OTK);
     expect(logs.join("\n")).not.toContain(session.split(".")[0]);
@@ -345,18 +475,23 @@ describe("sessions", () => {
     expect(res.headers.get("set-cookie")).toBeNull();
   });
 
-  test("HTML view escapes hostile strings from /verify", async () => {
+  test("HTML view escapes hostile strings from /verify (name, alias, represents, skills)", async () => {
     const hostile = structuredClone(ALICE);
     hostile.scope.identity.name = "<script>alert(1)</script>";
+    hostile.scope.identity.alias = '<b>evil</b>@id.tokenbar.me';
+    hostile.scope.represents = ['<svg onload="alert(3)">'];
     hostile.scope.capabilities.skills = [{ id: "x", name: '<img src=x onerror="alert(2)">' }];
     answer(hostile);
     const { login, call } = demo();
     const res = await login({ tokenbar_otk: OTK });
     const html = await (await call("/", { headers: { accept: "text/html", cookie: cookieOf(res) } })).text();
-    expect(html).toContain("alice-1@tokenbar.me");
+    expect(html).toContain("tb-alice-1234@id.tokenbar.me");
     expect(html).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
+    expect(html).toContain("&lt;b&gt;evil&lt;/b&gt;@id.tokenbar.me");
+    expect(html).toContain("&lt;svg onload=&quot;alert(3)&quot;&gt;");
     expect(html).not.toContain("<script>");
     expect(html).not.toContain("<img");
+    expect(html).not.toContain("<svg");
   });
 });
 

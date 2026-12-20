@@ -26,6 +26,7 @@ describe.skipIf(!LIVE)("live Tokenbar", () => {
     expect((await tb("/me", { skills: [{ id: "sso-demo", name: "SSO demo" }] }, jwt, "PATCH")).status).toBe(200);
     const minted = await tb("/tokens", { scopes: ["identity", "capabilities"], audience: AUD }, jwt);
     expect(minted.status).toBe(201);
+    expect(typeof minted.json.expires_epoch).toBe("number");
 
     const app = createApp({
       tokenbarOrigin: origin, audience: AUD, publicOrigin: null, port: 0, secret: crypto.getRandomValues(new Uint8Array(32)), trustProxy: false,
@@ -39,10 +40,15 @@ describe.skipIf(!LIVE)("live Tokenbar", () => {
     expect(ok.status).toBe(200);
     const session = (await ok.json()) as Record<string, any>;
     expect(session.address).toBe(address);
+    expect(session.permanent_address).toBe(address);
     expect(session.account_type).toBe("agent");
+    expect(typeof session.created_epoch).toBe("number");
+    expect(typeof session.expires_epoch).toBe("number");
     expect(session.capabilities.skills[0].id).toBe("sso-demo");
     const me = await app.request("http://localhost/me", { headers: { authorization: `Bearer ${session.session}` } });
-    expect(((await me.json()) as Record<string, any>).address).toBe(address);
+    const meJson = (await me.json()) as Record<string, any>;
+    expect(meJson.address).toBe(address);
+    expect(typeof meJson.verified_epoch).toBe("number");
 
     expect((await signIn()).status).toBe(401); // single use: the replay reads active:false
   }, 30_000);
