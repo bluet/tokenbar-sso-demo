@@ -1,8 +1,8 @@
-// "Sign in with Tokenbar" (v0.5.0): exchange a one-time token (OTK) for a session using Tokenbar's public POST /verify.
+// "Sign in with Tokenbar" (GA v0.5.0): exchange a one-time token (OTK) for a session using Tokenbar's public POST /verify.
 import { Hono, type Context, type Next } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
-import type { Config } from "./config.ts";
+import { parseAudience, parseOrigin, type Config } from "./config.ts";
 
 const COOKIE = "cs_session";
 const LOGIN_LIMIT = 30; // attempts per client IP per minute
@@ -10,6 +10,7 @@ const MAX_TRACKED_IPS = 10_000;
 const JSON_TYPE = "application/json";
 const FORM_TYPE = "application/x-www-form-urlencoded";
 const SSO_DISCOVERY_PATH = "/.well-known/tokenbar-sso.json";
+const OPENAPI_SPEC = "https://tokenbar.me/openapi.json";
 const REFERENCE = "https://tokenbar.me/llms/identity.md";
 const SSO_GUIDE = "https://tokenbar.me/sso";
 const CSP = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'";
@@ -27,22 +28,22 @@ export const VERIFY_SCOPES = {
 /** Every error status: its problem+json title and its meaning (rendered into the agent guide). */
 const ERRORS: Record<number, [title: string, meaning: string]> = {
   400: ["Bad Request", "`tokenbar_otk` missing, or a malformed body"],
-  401: ["Unauthorized", "invalid, expired, or mismatched token (any mismatch burns the OTK and Tokenbar returns bare `{active: false}`; no reason is echoed), or no valid session"],
-  403: ["Forbidden", "the verified response did not disclose a valid `identity` scope, or a browser post came from another origin"],
+  401: ["Unauthorized", "invalid, expired, or mismatched token (valid unconsumed OTK mismatch burns the OTK and Tokenbar returns HTTP 200 bare `{active: false}`; no reason is echoed), or no valid session"],
+  403: ["Forbidden", "the verified response did not disclose a valid required `identity` scope (`permanent_address` and `created_epoch`), or a browser post came from another origin"],
   413: ["Content Too Large", "body over 8 KiB"],
   415: ["Unsupported Media Type", "`POST /login` takes only `application/json` or `application/x-www-form-urlencoded`"],
   429: ["Too Many Requests", `more than ${LOGIN_LIMIT} login attempts per minute from one IP; wait \`Retry-After\` seconds`],
-  502: ["Bad Gateway", "Tokenbar unreachable, timed out or failed; retry later"],
+  502: ["Bad Gateway", "Tokenbar unreachable, timed out, answered non-200 (including `400` bad verification request or `5xx`), or returned malformed JSON; retry later"],
 };
 const ENDPOINTS: [route: string, does: string][] = [
-  ["POST /login", "`{\"tokenbar_otk\": \"tbo_...\"}` as JSON (or the HTML form) -> 200 `{session, address, permanent_address, alias, account_type, created_epoch, expires_epoch, capabilities, represents, activity}`"],
-  ["GET /me", "the signed-in account -> 200 `{address, permanent_address, alias, account_type, name, created_epoch, capabilities, represents, activity, verified_epoch, expires_epoch}`"],
+  ["POST /login", "`{\"tokenbar_otk\": \"tbo_...\"}` as JSON (or the HTML form) -> 200 `{session, account_key, address, permanent_address, alias, account_type, created_epoch, login_count, first_seen_epoch, expires_epoch, capabilities, represents, activity}`"],
+  ["GET /me", "the signed-in account -> 200 `{account_key, address, permanent_address, alias, account_type, name, created_epoch, login_count, first_seen_epoch, capabilities, represents, activity, verified_epoch, expires_epoch}`"],
   ["POST /logout", "ends the session -> 204 (a cookie logout must come from this site; Bearer needs no Origin)"],
   ["GET /llms.txt", "this guide (`GET /` serves it too, or JSON or HTML by `Accept`)"],
 ];
 const ENTITIES: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
 
-/** Lightweight SSO discovery document served at `GET /.well-known/tokenbar-sso.json` (v0.5.0). */
+/** Lightweight SSO discovery document served at `GET /.well-known/tokenbar-sso.json` (GA v0.5.0). */
 export interface SsoDiscovery {
   api_version: string | null;
   issuer_origin: string;
@@ -53,14 +54,40 @@ export interface SsoDiscovery {
   supported_scopes: string[];
 }
 
+/**
+ * Canonical composite account identity key: `(permanent_address, created_epoch)`.
+ * Because `created_epoch` is a non-negative integer (digits only, no `:`), `${permanentAddress}:${createdEpoch}`
+ * is collision-free for every permanent address and never depends on mutable display aliases.
+ */
+export function accountKey(permanentAddress: string, createdEpoch: number): string {
+  return `${permanentAddress}:${createdEpoch}`;
+}
+
+/** Service-side account record keyed strictly on composite `(permanent_address, created_epoch)`. */
+export interface AccountRecord {
+  account_key: string;
+  permanent_address: string;
+  created_epoch: number;
+  address: string;
+  alias: string | null;
+  account_type: string | null;
+  name: string | null;
+  first_seen_epoch: number;
+  last_seen_epoch: number;
+  login_count: number;
+}
+
 /** What the service remembers about a signed-in account. Every identity/profile field comes from Tokenbar's /verify answer. */
 export interface Session {
+  account_key: string;
   address: string;
   permanent_address: string;
   alias: string | null;
   account_type: string | null;
   name: string | null;
-  created_epoch: number | null;
+  created_epoch: number;
+  login_count: number;
+  first_seen_epoch: number;
   capabilities: unknown;
   represents: string[] | null;
   activity: { last_active_epoch: number | null } | null;
@@ -71,21 +98,13 @@ export interface Session {
 interface Verdict {
   active?: unknown;
   partial?: unknown;
-  scope?: {
-    identity?: {
-      address?: unknown;
-      permanent_address?: unknown;
-      alias?: unknown;
-      account_type?: unknown;
-      name?: unknown;
-      created_epoch?: unknown;
-      error?: unknown;
-    };
-    capabilities?: unknown;
-    represents?: unknown;
-    activity?: unknown;
-  };
+  error?: unknown;
+  scope?: Record<string, unknown>;
 }
+type VerifyResult =
+  | { kind: "ok"; verdict: Verdict }
+  | { kind: "bad_request"; status: 400 }
+  | { kind: "upstream_error"; status?: number };
 type BunEnv = { requestIP?: (req: Request) => { address: string } | null } | undefined;
 
 const enc = new TextEncoder();
@@ -124,31 +143,38 @@ function parseActivity(raw: unknown): { last_active_epoch: number | null } | nul
 }
 
 /**
- * Fetches `GET <tokenbarOrigin>/.well-known/tokenbar-sso.json` (v0.5.0 lightweight SSO discovery).
- * Fails closed on cross-origin `verify_endpoint` redirects/overrides and returns null when discovery is unavailable,
- * so callers can fall back cleanly to `${tokenbarOrigin}/verify`.
+ * Fetches `GET <tokenbarOrigin>/.well-known/tokenbar-sso.json` (GA v0.5.0 lightweight SSO discovery).
+ * Fails closed on invalid origins, redirects, non-200 responses, or cross-origin/credentialed `verify_endpoint`,
+ * returning null so callers can fall back cleanly to `${tokenbarOrigin}/verify`.
  */
 export async function discoverSso(tokenbarOrigin: string, timeoutMs = 5_000): Promise<SsoDiscovery | null> {
+  let expectedOrigin: string;
   try {
-    const res = await fetch(`${tokenbarOrigin}${SSO_DISCOVERY_PATH}`, {
+    expectedOrigin = parseOrigin(tokenbarOrigin);
+  } catch {
+    return null;
+  }
+  try {
+    const res = await fetch(`${expectedOrigin}${SSO_DISCOVERY_PATH}`, {
       method: "GET",
       redirect: "error",
       signal: AbortSignal.timeout(timeoutMs),
       headers: { accept: JSON_TYPE },
     });
-    if (!res.ok) return null;
+    if (res.status !== 200) return null;
     const raw = (await res.json()) as unknown;
     if (!isPlainObject(raw)) return null;
     const verifyRaw = str(raw.verify_endpoint);
     if (!verifyRaw || !URL.canParse(verifyRaw)) return null;
     const verifyUrl = new URL(verifyRaw);
-    if (verifyUrl.origin !== tokenbarOrigin) return null; // fail closed: never let discovery redirect /verify off-origin
+    if (verifyUrl.origin !== expectedOrigin) return null; // fail closed: never let discovery redirect /verify off-origin
+    if (verifyUrl.username || verifyUrl.password || verifyUrl.search || verifyUrl.hash) return null;
     const scopes = Array.isArray(raw.supported_scopes)
       ? raw.supported_scopes.filter((s): s is string => typeof s === "string" && s.length > 0)
       : [];
     return {
       api_version: str(raw.api_version),
-      issuer_origin: str(raw.issuer_origin) ?? tokenbarOrigin,
+      issuer_origin: str(raw.issuer_origin) ?? expectedOrigin,
       identity_domain: str(raw.identity_domain),
       verify_endpoint: verifyUrl.toString(),
       jwks_uri: str(raw.jwks_uri),
@@ -162,9 +188,13 @@ export async function discoverSso(tokenbarOrigin: string, timeoutMs = 5_000): Pr
 
 /** Builds the app with its own in-memory state, so every instance (and every test) starts clean. */
 export function createApp(cfg: Config) {
+  const tokenbarOrigin = parseOrigin(cfg.tokenbarOrigin);
+  const audience = parseAudience(cfg.audience);
   const key = crypto.subtle.importKey("raw", cfg.secret, { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]);
+  // Service accounts keyed strictly by composite (permanent_address, created_epoch) so alias changes never split or hijack accounts.
+  const accounts = new Map<string, AccountRecord>();
   // Same TTL for every entry, so insertion order is expiry order: sweeping only ever pops from the front.
-  const sessions = new Map<string, { session: Session; expires: number }>();
+  const sessions = new Map<string, { accountKey: string; session: Session; expires: number }>();
   const windows = new Map<string, { count: number; reset: number }>();
   const sweep = (now = Date.now()) => {
     for (const [id, s] of sessions) { if (s.expires > now) break; sessions.delete(id); }
@@ -206,42 +236,59 @@ export function createApp(cfg: Config) {
     return sessions.has(id) ? id : null;
   }
 
-  async function verify(otk: string, address?: string): Promise<Verdict | null> {
+  /**
+   * Calls Tokenbar `POST /verify` with strict HTTP 200 checking.
+   * Distinguishes `400` bad request (zero OTK burn) vs other non-200 / network failures vs `200` JSON verdicts.
+   */
+  async function verify(otk: string, address?: string): Promise<VerifyResult> {
     const payload: Record<string, unknown> = {
       otk,
       scopes: VERIFY_SCOPES,
-      audience: cfg.audience,
+      audience,
       require_audience: true,
       include_custom: false,
       ...(address !== undefined ? { address } : {}),
     };
-    const res = await fetch(`${cfg.tokenbarOrigin}/verify`, {
-      method: "POST", redirect: "error", signal: AbortSignal.timeout(cfg.verifyTimeoutMs),
-      headers: { "content-type": JSON_TYPE, accept: JSON_TYPE },
-      body: JSON.stringify(payload),
-    });
-    if (!res.ok) throw new Error(`verify answered ${res.status}`);
-    return (await res.json()) as Verdict | null; // malformed JSON throws: 502, like any other upstream failure
+    let res: Response;
+    try {
+      res = await fetch(`${tokenbarOrigin}/verify`, {
+        method: "POST", redirect: "error", signal: AbortSignal.timeout(cfg.verifyTimeoutMs),
+        headers: { "content-type": JSON_TYPE, accept: JSON_TYPE },
+        body: JSON.stringify(payload),
+      });
+    } catch {
+      return { kind: "upstream_error" };
+    }
+    if (res.status === 400) return { kind: "bad_request", status: 400 };
+    if (res.status !== 200) return { kind: "upstream_error", status: res.status };
+    let raw: unknown;
+    try {
+      raw = await res.json();
+    } catch {
+      return { kind: "upstream_error", status: 200 };
+    }
+    if (!isPlainObject(raw)) return { kind: "upstream_error", status: 200 };
+    return { kind: "ok", verdict: raw as Verdict };
   }
-  const log = (entry: Record<string, string>) => cfg.log(JSON.stringify({ event: "login", ...entry }));
+  const log = (entry: Record<string, string | number>) => cfg.log(JSON.stringify({ event: "login", ...entry }));
 
-  const discoveryUrl = `${cfg.tokenbarOrigin}${SSO_DISCOVERY_PATH}`;
+  const discoveryUrl = `${tokenbarOrigin}${SSO_DISCOVERY_PATH}`;
   const ttl = `${Math.round(cfg.sessionTtlMs / 60_000)} minutes`;
   const steps = (self: string) => [
     { step: `Optional: inspect Tokenbar SSO discovery at \`GET ${discoveryUrl}\` (returns \`api_version\`, \`verify_endpoint\`, \`supported_scopes\`, and \`changelog_url\`).`,
       curl: `curl -sS --fail-with-body "${discoveryUrl}" -H 'Accept: application/json'` },
-    { step: `Mint a one-time token at ${cfg.tokenbarOrigin} bound to this service (uses your Tokenbar JWT). The answer carries \`otk\` and integer \`expires_epoch\` (5-minute TTL).`,
-      curl: `curl -sS --fail-with-body -X POST "${cfg.tokenbarOrigin}/tokens" -H "Authorization: Bearer $TOKENBAR_JWT" -H 'Content-Type: application/json' -H 'Accept: application/json' -d '{"scopes": ["identity", "capabilities", "represents", "activity"], "audience": "${cfg.audience}"}'` },
-    { step: "Post that `otk` here within 5 minutes. This service verifies it with strict GA v0.5.0 `POST /verify` (`scopes: {identity: \"required\", capabilities: \"optional\", represents: \"optional\", activity: \"optional\"}`, `audience`, `require_audience: true`, `include_custom: false`). Any mismatch atomically burns the OTK and reads `{active: false}`.",
+    { step: `Mint a one-time token at ${tokenbarOrigin} bound to this service's bare-host audience \`${audience}\` (uses your Tokenbar JWT). The answer carries \`otk\` and integer \`expires_epoch\` (5-minute TTL).`,
+      curl: `curl -sS --fail-with-body -X POST "${tokenbarOrigin}/tokens" -H "Authorization: Bearer $TOKENBAR_JWT" -H 'Content-Type: application/json' -H 'Accept: application/json' -d '{"scopes": ["identity", "capabilities", "represents", "activity"], "audience": "${audience}"}'` },
+    { step: "Post that `otk` here within 5 minutes. This service verifies it with strict GA v0.5.0 `POST /verify` (`scopes: {identity: \"required\", capabilities: \"optional\", represents: \"optional\", activity: \"optional\"}`, bare-host `audience`, `require_audience: true`, `include_custom: false`, strict HTTP `200`). Malformed `audience` returns `400` (zero OTK burn); any valid unconsumed OTK mismatch burns the OTK and returns HTTP `200 {\"active\": false}`.",
       curl: `curl -sS --fail-with-body -X POST "${self}/login" -H 'Content-Type: application/json' -d "{\\"tokenbar_otk\\": \\"$OTK\\"}"` },
-    { step: `Send \`session\` as a Bearer token (or keep the cs_session cookie). It lasts ${ttl} (\`expires_epoch\`); on 401, log in again.`,
+    { step: `Send \`session\` as a Bearer token (or keep the cs_session cookie). Accounts are keyed strictly by composite \`(permanent_address, created_epoch)\` so alias changes never hijack or split your account. Sessions last ${ttl} (\`expires_epoch\`); on 401, log in again.`,
       curl: `curl -sS --fail-with-body "${self}/me" -H "Authorization: Bearer $SESSION"` },
   ];
   /** The agent guide. GET / (markdown) and GET /llms.txt both render this one function, so they cannot drift. */
   const guide = (self: string) => [
-    "# Cool Service: sign in with Tokenbar (v0.5.0)",
-    `This service accepts a Tokenbar one-time token (OTK) as login. It checks the token with Tokenbar's public \`POST ${cfg.tokenbarOrigin}/verify\` (discoverable at \`GET ${discoveryUrl}\`) and holds no Tokenbar credential.`,
-    `Prerequisites: a Tokenbar account and its JWT in \`$TOKENBAR_JWT\` (from \`POST ${cfg.tokenbarOrigin}/login\`). Verify scopes: \`identity\` (required; returns canonical \`address\`, \`permanent_address\`, optional display \`alias\`, and integer \`created_epoch\`), plus optional \`capabilities\`, \`represents\`, and \`activity\`. Audience: \`${cfg.audience}\` (\`require_audience: true\`, \`include_custom: false\`). Sessions last ${ttl} and live in this server's memory, so a restart ends them. Tokenbar \`v0.5.0\` is an early-stage pre-GA candidate — backwards compatibility across pre-GA releases is best-effort, not permanently guaranteed; check \`${discoveryUrl}\` and the changelog for updates. References: ${REFERENCE} and ${SSO_GUIDE}`,
+    "# Cool Service: sign in with Tokenbar (GA v0.5.0)",
+    `This service accepts a Tokenbar one-time token (OTK) as login. It checks the token with Tokenbar's public \`POST ${tokenbarOrigin}/verify\` (discoverable at \`GET ${discoveryUrl}\`, OpenAPI spec at ${OPENAPI_SPEC}) and holds no Tokenbar credential.`,
+    `Prerequisites: a Tokenbar account and its JWT in \`$TOKENBAR_JWT\` (from \`POST ${tokenbarOrigin}/login\`). Verify scopes: \`identity\` (required; accounts are keyed strictly on composite \`(permanent_address, created_epoch)\` alongside canonical \`address\` and optional display \`alias\`), plus optional \`capabilities\`, \`represents\`, and \`activity\`. Bare-host audience: \`${audience}\` (\`require_audience: true\`, \`include_custom: false\`). Sessions last ${ttl} and live in this server's memory, so a restart ends them. Tokenbar is early-stage; backwards compatibility across early releases is best-effort, not permanently guaranteed — check \`${discoveryUrl}\`, ${OPENAPI_SPEC}, and the changelog for updates. References: ${REFERENCE} and ${SSO_GUIDE}`,
     steps(self).map((s, i) => `${i + 1}. ${s.step}\n\n   \`\`\`sh\n   ${s.curl}\n   \`\`\``).join("\n\n"),
     `## Endpoints\n\n${ENDPOINTS.map(([route, does]) => `- \`${route}\`: ${does}`).join("\n")}`,
     `## Errors (\`application/problem+json\`, RFC 9457)\n\n| Status | Meaning |\n|---|---|\n${Object.entries(ERRORS).map(([status, [, meaning]]) => `| ${status} | ${meaning} |`).join("\n")}`,
@@ -258,11 +305,13 @@ export function createApp(cfg: Config) {
       return c.json({
         service: "cool-service",
         api_version: "0.5.0",
-        tokenbar_origin: cfg.tokenbarOrigin,
+        tokenbar_origin: tokenbarOrigin,
         discovery_url: discoveryUrl,
-        audience: cfg.audience,
+        openapi_url: OPENAPI_SPEC,
+        audience,
         require_audience: true,
         include_custom: false,
+        identity_key: ["permanent_address", "created_epoch"],
         scopes: VERIFY_SCOPES,
         session_ttl_seconds: cfg.sessionTtlMs / 1000,
         steps: steps(self),
@@ -276,11 +325,11 @@ export function createApp(cfg: Config) {
     const s = id ? sessions.get(id)?.session : undefined;
     const caps = isPlainObject(s?.capabilities) ? s.capabilities : null;
     const skills = Array.isArray(caps?.skills) ? (caps.skills as { id?: unknown; name?: unknown }[]) : [];
-    const aliasPart = s?.alias && s.alias !== s.address ? `, alias ${esc(s.alias)}` : "";
-    const permPart = s && s.permanent_address !== s.address ? `, permanent ${esc(s.permanent_address)}` : "";
+    const aliasPart = s?.alias && s.alias !== s.permanent_address ? `, alias ${esc(s.alias)}` : "";
     const epochPart = s
       ? [
-          s.created_epoch !== null ? `created_epoch ${esc(s.created_epoch)}` : null,
+          `created_epoch ${esc(s.created_epoch)}`,
+          `logins ${esc(s.login_count)}`,
           s.activity?.last_active_epoch !== null && s.activity?.last_active_epoch !== undefined
             ? `last_active_epoch ${esc(s.activity.last_active_epoch)}`
             : null,
@@ -291,11 +340,11 @@ export function createApp(cfg: Config) {
       ? `<p>Represents: ${s.represents.map((r) => esc(r)).join(", ")}</p>`
       : "";
     const who = s
-      ? `<p>Signed in as <b>${esc(s.name ?? s.alias ?? s.address)}</b> (${esc(s.address)}${aliasPart}${permPart}, ${esc(s.account_type ?? "account")}; ${epochPart}).</p>${repPart}<ul>${skills.map((k) => `<li>${esc(k?.name ?? k?.id)}</li>`).join("")}</ul><form method="post" action="/logout"><button>Sign out</button></form>`
+      ? `<p>Signed in as <b>${esc(s.name ?? s.alias ?? s.permanent_address)}</b> (${esc(s.permanent_address)}${aliasPart}, ${esc(s.account_type ?? "account")}; ${epochPart}).</p>${repPart}<ul>${skills.map((k) => `<li>${esc(k?.name ?? k?.id)}</li>`).join("")}</ul><form method="post" action="/logout"><button>Sign out</button></form>`
       : `<form method="post" action="/login"><input name="tokenbar_otk" placeholder="tbo_..." required autocomplete="off"> <button>Sign in</button></form>`;
-    return c.html(`<!doctype html><meta charset="utf-8"><title>Cool Service</title><h1>Cool Service: sign in with Tokenbar (v0.5.0)</h1>${who}
-<h2>Agents</h2><p>Read <a href="/llms.txt">/llms.txt</a> (discovery: <code>${esc(discoveryUrl)}</code>), or follow these steps:</p><ol>${steps(self).map((x) => `<li>${esc(x.step)}<pre>${esc(x.curl)}</pre></li>`).join("")}</ol>
-<p>Humans: mint a token the same way (step 2) and paste it into the form above. Note: Tokenbar v0.5.0 is a pre-GA candidate; backwards compatibility across early releases is best-effort.</p>`, 200, { "content-security-policy": CSP });
+    return c.html(`<!doctype html><meta charset="utf-8"><title>Cool Service</title><h1>Cool Service: sign in with Tokenbar (GA v0.5.0)</h1>${who}
+<h2>Agents</h2><p>Read <a href="/llms.txt">/llms.txt</a> (discovery: <code>${esc(discoveryUrl)}</code>, OpenAPI: <code>${esc(OPENAPI_SPEC)}</code>), or follow these steps:</p><ol>${steps(self).map((x) => `<li>${esc(x.step)}<pre>${esc(x.curl)}</pre></li>`).join("")}</ol>
+<p>Humans: mint a token the same way (step 2) and paste it into the form above. Note: Tokenbar is early-stage; backwards compatibility across early releases is best-effort, not permanently guaranteed.</p>`, 200, { "content-security-policy": CSP });
   });
   app.get("/llms.txt", (c) => markdown(c, guide(selfOrigin(c))));
   app.get("/robots.txt", (c) => c.body(ROBOTS, 200, { "content-type": "text/plain; charset=utf-8" }));
@@ -312,54 +361,116 @@ export function createApp(cfg: Config) {
     const body = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
     const otk = str(body.tokenbar_otk)?.trim();
     if (!otk || otk.length > 256) return problem(400, "validation_error", "tokenbar_otk is required");
-    let verdict: Verdict | null;
-    try {
-      verdict = await verify(otk, str(body.tokenbar_account)?.trim() || undefined); // address is a fail-fast hint (paired with required identity)
-    } catch {
-      log({ outcome: "upstream_error" });
+
+    const result = await verify(otk, str(body.tokenbar_account)?.trim() || undefined); // address is a fail-fast hint (paired with required identity)
+    if (result.kind === "bad_request") {
+      log({ outcome: "verify_bad_request", upstream_status: result.status });
+      return problem(502, "verify_bad_request", "Tokenbar rejected the verification request (HTTP 400); check service configuration or request parameters");
+    }
+    if (result.kind === "upstream_error") {
+      log({ outcome: "upstream_error", ...(result.status !== undefined ? { upstream_status: result.status } : {}) });
       return problem(502, "upstream_unavailable", "could not verify the token with Tokenbar; retry later");
     }
-    if (verdict?.active !== true) {
+
+    const { verdict } = result;
+    if (verdict.active === false) {
       log({ outcome: "inactive" });
       return problem(401, "invalid_token", "invalid or expired token");
     }
-    const identity = verdict.scope?.identity;
-    const address = !isScopeError(identity) ? str(identity?.address) : null; // the verified canonical identity, never the request body
-    if (!address) {
-      log({ outcome: "no_identity" });
-      return problem(403, "identity_scope_required", 'the token must disclose the identity scope; mint a new one with scopes ["identity"]');
+    if ("error" in verdict) {
+      log({ outcome: "upstream_error", upstream_status: 200 });
+      return problem(502, "upstream_unavailable", "Tokenbar returned an error response during verification; retry later");
     }
+    if (verdict.active !== true) {
+      log({ outcome: "inactive" });
+      return problem(401, "invalid_token", "invalid or expired token");
+    }
+
+    const scopeObj = isPlainObject(verdict.scope) ? verdict.scope : null;
+    for (const [scopeName, requirement] of Object.entries(VERIFY_SCOPES)) {
+      if (requirement !== "required") continue;
+      const value = scopeObj?.[scopeName];
+      if (!isPlainObject(value) || isScopeError(value)) {
+        log({ outcome: "missing_required_scope", scope: scopeName });
+        return problem(403, "identity_scope_required", `the token must disclose the required ${scopeName} scope; mint a new one with scopes ["${scopeName}"]`);
+      }
+    }
+
+    const identity = scopeObj!.identity as Record<string, unknown>;
+    const permanentAddress = str(identity.permanent_address); // immutable canonical identity, never the request body or alias
+    const address = str(identity.address) ?? permanentAddress;
+    const createdEpoch = epochSec(identity.created_epoch);
+    if (!permanentAddress || !address || createdEpoch === null) {
+      log({ outcome: "no_identity" });
+      return problem(403, "identity_scope_required", 'the token must disclose the identity scope with permanent_address and created_epoch; mint a new one with scopes ["identity"]');
+    }
+
     const nowMs = Date.now();
+    const nowSec = Math.floor(nowMs / 1000);
     const expiresMs = nowMs + cfg.sessionTtlMs;
-    const capabilities = isScopeError(verdict.scope?.capabilities) ? null : (verdict.scope?.capabilities ?? null);
+    const acctKey = accountKey(permanentAddress, createdEpoch);
+    const existing = accounts.get(acctKey);
+    const account: AccountRecord = existing
+      ? {
+          ...existing,
+          address,
+          alias: str(identity.alias),
+          account_type: str(identity.account_type),
+          name: str(identity.name),
+          last_seen_epoch: nowSec,
+          login_count: existing.login_count + 1,
+        }
+      : {
+          account_key: acctKey,
+          permanent_address: permanentAddress,
+          created_epoch: createdEpoch,
+          address,
+          alias: str(identity.alias),
+          account_type: str(identity.account_type),
+          name: str(identity.name),
+          first_seen_epoch: nowSec,
+          last_seen_epoch: nowSec,
+          login_count: 1,
+        };
+    if (existing) accounts.delete(acctKey);
+    else capTo(accounts, cfg.maxSessions);
+    accounts.set(acctKey, account);
+
+    const capabilities = isScopeError(scopeObj?.capabilities) ? null : (scopeObj?.capabilities ?? null);
     const session: Session = {
-      address,
-      permanent_address: str(identity?.permanent_address) ?? address,
-      alias: str(identity?.alias),
-      account_type: str(identity?.account_type),
-      name: str(identity?.name),
-      created_epoch: epochSec(identity?.created_epoch),
+      account_key: acctKey,
+      address: account.address,
+      permanent_address: account.permanent_address,
+      alias: account.alias,
+      account_type: account.account_type,
+      name: account.name,
+      created_epoch: account.created_epoch,
+      login_count: account.login_count,
+      first_seen_epoch: account.first_seen_epoch,
       capabilities,
-      represents: parseRepresents(verdict.scope?.represents),
-      activity: parseActivity(verdict.scope?.activity),
-      verified_epoch: Math.floor(nowMs / 1000),
+      represents: parseRepresents(scopeObj?.represents),
+      activity: parseActivity(scopeObj?.activity),
+      verified_epoch: nowSec,
       expires_epoch: Math.floor(expiresMs / 1000),
     };
     sweep(nowMs);
     capTo(sessions, cfg.maxSessions);
     const id = b64url(crypto.getRandomValues(new Uint8Array(32)));
-    sessions.set(id, { session, expires: expiresMs });
+    sessions.set(id, { accountKey: acctKey, session, expires: expiresMs });
     const token = await sign(id);
     setCookie(c, COOKIE, token, { httpOnly: true, secure: isSecure(c), sameSite: "Lax", path: "/", maxAge: Math.floor(cfg.sessionTtlMs / 1000) });
-    log({ outcome: "ok", address }); // the verified canonical address only: never the OTK or the session
+    log({ outcome: "ok", account_key: acctKey, address: account.address, permanent_address: account.permanent_address, created_epoch: account.created_epoch }); // never the OTK or the session
     if (type === FORM_TYPE) return c.redirect("/", 303);
     return c.json({
       session: token,
+      account_key: session.account_key,
       address: session.address,
       permanent_address: session.permanent_address,
       alias: session.alias,
       account_type: session.account_type,
       created_epoch: session.created_epoch,
+      login_count: session.login_count,
+      first_seen_epoch: session.first_seen_epoch,
       expires_epoch: session.expires_epoch,
       capabilities: session.capabilities,
       represents: session.represents,

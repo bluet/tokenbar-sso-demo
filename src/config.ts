@@ -2,7 +2,7 @@
 
 export interface Config {
   tokenbarOrigin: string; // e.g. https://tokenbar.me (bare origin, no trailing slash)
-  audience: string; // the value agents must bind their OTK to
+  audience: string; // canonical bare host agents must bind their OTK to (e.g. cool-service.tokenbar.io)
   publicOrigin: string | null; // the origin browsers use; null = derive it from each request's Host
   port: number;
   secret: Uint8Array<ArrayBuffer>; // HMAC key for session tokens, >= 32 bytes
@@ -14,11 +14,22 @@ export interface Config {
 }
 
 const EXAMPLE_AUDIENCE = "cool-service.example.com";
+const DNS_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const isLoopbackHost = (hostname: string) => hostname === "localhost" || hostname === "127.0.0.1";
+
+function isValidAudienceHost(hostname: string): boolean {
+  if (isLoopbackHost(hostname)) return true;
+  if (hostname.length === 0 || hostname.length > 253 || hostname.endsWith(".")) return false;
+  const labels = hostname.split(".");
+  if (labels.length < 2) return false;
+  if (!labels.every((label) => DNS_LABEL.test(label))) return false;
+  return !/^\d+$/.test(labels[labels.length - 1]!);
+}
 
 /** Returns the bare origin; throws unless https, or plain http on localhost / 127.0.0.1. */
 export function parseOrigin(raw: string, name = "TOKENBAR_ORIGIN"): string {
   const url = URL.canParse(raw) ? new URL(raw) : null;
-  const local = url?.protocol === "http:" && (url.hostname === "localhost" || url.hostname === "127.0.0.1");
+  const local = url?.protocol === "http:" && isLoopbackHost(url.hostname);
   if (!url || (url.protocol !== "https:" && !local)) {
     // The value is never echoed: a misplaced secret must not end up in the logs.
     throw new Error(`${name} must be an https URL (plain http only for localhost/127.0.0.1)`);
@@ -26,11 +37,42 @@ export function parseOrigin(raw: string, name = "TOKENBAR_ORIGIN"): string {
   return url.origin;
 }
 
-/** An audience that is a bare hostname doubles as the public origin: sso.example.org -> https://sso.example.org. */
+/**
+ * Validates and normalizes an audience to a canonical lowercase bare host (`host` or `host:port`).
+ * Accepts either a bare hostname (e.g. `cool-service.tokenbar.io`) or a normalized `https://` origin
+ * (plain `http://` only for `localhost`/`127.0.0.1`). Rejects paths, query/fragment, credentials, and malformed hosts.
+ */
+export function parseAudience(raw: string, name = "SERVICE_AUDIENCE"): string {
+  function fail(): never {
+    // Never echo the rejected value in case a secret was placed in the variable.
+    throw new Error(`${name} must be a valid bare hostname or https origin (no path, query, fragment, or credentials)`);
+  }
+  const trimmed = raw.trim();
+  if (!trimmed || /\s/.test(trimmed) || /:\/*$/.test(trimmed)) fail();
+
+  let url: URL;
+  if (trimmed.includes("://")) {
+    if (!URL.canParse(trimmed)) fail();
+    url = new URL(trimmed);
+    const local = url.protocol === "http:" && isLoopbackHost(url.hostname);
+    if (url.protocol !== "https:" && !local) fail();
+    if (url.pathname !== "/") fail();
+  } else {
+    if (/[/?#@\\]/.test(trimmed)) fail();
+    if (!URL.canParse(`https://${trimmed}`)) fail();
+    url = new URL(`https://${trimmed}`);
+    if (url.pathname !== "/") fail();
+  }
+  if (url.username || url.password || url.search || url.hash) fail();
+  if (url.port === "0" || !isValidAudienceHost(url.hostname)) fail();
+  return url.host;
+}
+
+/** A non-example, non-loopback bare-host audience doubles as the default HTTPS public origin. */
 function audienceOrigin(audience: string): string | null {
-  const ok = audience !== EXAMPLE_AUDIENCE && audience.includes(".") && URL.canParse(`https://${audience}`);
-  const url = ok ? new URL(`https://${audience}`) : null;
-  return url?.host === audience.toLowerCase() ? url.origin : null; // no path, port 443 spelled out, userinfo, ...
+  if (audience === EXAMPLE_AUDIENCE) return null;
+  const url = new URL(`https://${audience}`);
+  return isLoopbackHost(url.hostname) ? null : url.origin;
 }
 
 /** Decodes a hex or base64 secret; throws unless it yields at least 32 bytes. */
@@ -50,7 +92,7 @@ export function decodeSecret(text: string): Uint8Array<ArrayBuffer> {
 export async function loadConfig(env: Record<string, string | undefined>): Promise<{ config: Config; ephemeral: boolean }> {
   const port = Number(env.PORT ?? 3200);
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error("PORT must be an integer between 0 and 65535");
-  const audience = env.SERVICE_AUDIENCE ?? EXAMPLE_AUDIENCE;
+  const audience = env.SERVICE_AUDIENCE === undefined ? EXAMPLE_AUDIENCE : parseAudience(env.SERVICE_AUDIENCE);
   const file = env.SESSION_SECRET_FILE;
   const config: Config = {
     tokenbarOrigin: parseOrigin(env.TOKENBAR_ORIGIN ?? "https://tokenbar.me"),

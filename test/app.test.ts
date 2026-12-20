@@ -1,7 +1,7 @@
 // Unit tests against a fake Tokenbar `POST /verify` and `GET /.well-known/tokenbar-sso.json` on a random local port.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { Hono } from "hono";
-import { createApp, discoverSso, VERIFY_SCOPES } from "../src/app.ts";
+import { accountKey, createApp, discoverSso, VERIFY_SCOPES } from "../src/app.ts";
 import type { Config } from "../src/config.ts";
 
 const AUD = "cool-service.example.com";
@@ -25,20 +25,26 @@ const ALICE = {
 
 // The fake answers with `reply` / `discovery` and records every /verify request body it receives.
 const fake = {
-  reply: { status: 200, body: ALICE as unknown, delayMs: 0 },
-  discovery: { status: 200, body: null as unknown },
+  reply: { status: 200, body: ALICE as unknown, rawText: null as string | null, delayMs: 0 },
+  discovery: { status: 200, body: null as unknown, rawText: null as string | null, redirectTo: null as string | null },
   seen: [] as Record<string, unknown>[],
 };
 const tokenbar = new Hono()
   .post("/verify", async (c) => {
     fake.seen.push(await c.req.json());
     if (fake.reply.delayMs) await Bun.sleep(fake.reply.delayMs);
-    return new Response(JSON.stringify(fake.reply.body), {
+    if (fake.reply.status === 204) return new Response(null, { status: 204 });
+    const payload = fake.reply.rawText ?? JSON.stringify(fake.reply.body);
+    return new Response(payload, {
       status: fake.reply.status,
       headers: { "content-type": "application/json", "cache-control": "no-store" },
     });
   })
   .get("/.well-known/tokenbar-sso.json", () => {
+    if (fake.discovery.redirectTo) {
+      return new Response(null, { status: 302, headers: { location: fake.discovery.redirectTo } });
+    }
+    if (fake.discovery.status === 204) return new Response(null, { status: 204 });
     const body = fake.discovery.body ?? {
       api_version: "0.5.0",
       issuer_origin: origin,
@@ -48,7 +54,8 @@ const tokenbar = new Hono()
       changelog_url: `${origin}/llms/changes.md`,
       supported_scopes: ["activity", "balance", "capabilities", "identity", "represents"],
     };
-    return new Response(JSON.stringify(body), {
+    const payload = fake.discovery.rawText ?? JSON.stringify(body);
+    return new Response(payload, {
       status: fake.discovery.status,
       headers: { "content-type": "application/json", "cache-control": "public, max-age=300" },
     });
@@ -63,8 +70,17 @@ beforeAll(() => {
 afterAll(() => server.stop(true));
 
 function answer(body: unknown, status = 200, delayMs = 0) {
-  fake.reply = { status, body, delayMs };
+  fake.reply = { status, body, rawText: null, delayMs };
   fake.seen = [];
+}
+
+function answerRaw(rawText: string, status = 200) {
+  fake.reply = { status, body: null, rawText, delayMs: 0 };
+  fake.seen = [];
+}
+
+function setDiscovery(over: Partial<typeof fake.discovery> = {}) {
+  fake.discovery = { status: 200, body: null, rawText: null, redirectTo: null, ...over };
 }
 
 /** A fresh demo instance (own sessions, own rate limiter) talking to the fake. */
@@ -86,9 +102,9 @@ const cookieOf = (res: Response) => (res.headers.get("set-cookie") ?? "").split(
 const bearer = (token: string) => ({ headers: { authorization: `Bearer ${token}` } });
 
 describe("GET /.well-known/tokenbar-sso.json discovery", () => {
-  test("parses valid v0.5.0 discovery metadata on the configured origin", async () => {
-    fake.discovery = { status: 200, body: null };
-    const doc = await discoverSso(origin, 500);
+  test("parses valid GA v0.5.0 discovery metadata on the configured origin", async () => {
+    setDiscovery();
+    const doc = await discoverSso(`${origin}/`, 500);
     expect(doc).toEqual({
       api_version: "0.5.0",
       issuer_origin: origin,
@@ -100,17 +116,32 @@ describe("GET /.well-known/tokenbar-sso.json discovery", () => {
     });
   });
 
-  test("fails closed on cross-origin verify_endpoint or non-200 discovery", async () => {
-    fake.discovery = { status: 200, body: { api_version: "0.5.0", verify_endpoint: "https://evil.example/verify" } };
+  test("fails closed on cross-origin, credentialed, redirected, non-200, or malformed discovery", async () => {
+    setDiscovery({ body: { api_version: "0.5.0", verify_endpoint: "https://evil.example/verify" } });
     expect(await discoverSso(origin, 500)).toBeNull();
-    fake.discovery = { status: 404, body: { error: "not_found" } };
+    setDiscovery({ body: { api_version: "0.5.0", verify_endpoint: "http://127.0.0.1:9999/verify" } });
     expect(await discoverSso(origin, 500)).toBeNull();
-    fake.discovery = { status: 200, body: null };
+    setDiscovery({ body: { api_version: "0.5.0", verify_endpoint: `https://127.0.0.1:${server.port}/verify` } });
+    expect(await discoverSso(origin, 500)).toBeNull();
+    setDiscovery({ body: { api_version: "0.5.0", verify_endpoint: `http://u:p@127.0.0.1:${server.port}/verify` } });
+    expect(await discoverSso(origin, 500)).toBeNull();
+    setDiscovery({ body: { api_version: "0.5.0", verify_endpoint: `${origin}/verify?x=1` } });
+    expect(await discoverSso(origin, 500)).toBeNull();
+    setDiscovery({ redirectTo: `${origin}/verify` });
+    expect(await discoverSso(origin, 500)).toBeNull();
+    for (const status of [201, 204, 404, 500]) {
+      setDiscovery({ status, body: { api_version: "0.5.0", verify_endpoint: `${origin}/verify` } });
+      expect(await discoverSso(origin, 500)).toBeNull();
+    }
+    setDiscovery({ rawText: "{not json" });
+    expect(await discoverSso(origin, 500)).toBeNull();
+    expect(await discoverSso("http://evil.example", 500)).toBeNull();
+    setDiscovery();
   });
 });
 
 describe("GET /", () => {
-  test("negotiates markdown, JSON and HTML over the same v0.5.0 content", async () => {
+  test("negotiates markdown, JSON and HTML over the same GA v0.5.0 content", async () => {
     const { call } = demo();
     const md = await call("/", { headers: { accept: "text/markdown" } });
     expect(md.headers.get("content-type")).toMatch(/text\/markdown/);
@@ -118,8 +149,10 @@ describe("GET /", () => {
     expect(mdText).toContain(`"audience": "${AUD}"`);
     expect(mdText).toContain(`${origin}/tokens`);
     expect(mdText).toContain(`${origin}/.well-known/tokenbar-sso.json`);
-    expect(mdText).toContain("v0.5.0");
+    expect(mdText).toContain("https://tokenbar.me/openapi.json");
+    expect(mdText).toContain("GA v0.5.0");
     expect(mdText).toContain("best-effort");
+    expect(mdText).not.toContain("pre-GA");
 
     const anyType = await call("/", { headers: { accept: "*/*" } });
     expect(anyType.headers.get("content-type")).toMatch(/text\/markdown/);
@@ -129,6 +162,8 @@ describe("GET /", () => {
     expect(json.audience).toBe(AUD);
     expect(json.tokenbar_origin).toBe(origin);
     expect(json.discovery_url).toBe(`${origin}/.well-known/tokenbar-sso.json`);
+    expect(json.openapi_url).toBe("https://tokenbar.me/openapi.json");
+    expect(json.identity_key).toEqual(["permanent_address", "created_epoch"]);
     expect(json.require_audience).toBe(true);
     expect(json.include_custom).toBe(false);
     expect(json.scopes).toEqual(VERIFY_SCOPES);
@@ -139,9 +174,11 @@ describe("GET /", () => {
     const htmlText = await html.text();
     expect(htmlText).toContain('<form method="post" action="/login">');
     expect(htmlText).toContain("/.well-known/tokenbar-sso.json");
+    expect(htmlText).toContain("https://tokenbar.me/openapi.json");
+    expect(htmlText).not.toContain("pre-GA");
   });
 
-  test("GET /llms.txt is the very same markdown guide, with every error status and v0.5.0 rules", async () => {
+  test("GET /llms.txt is the very same markdown guide, with every error status and GA v0.5.0 rules", async () => {
     const { call } = demo();
     const llms = await call("/llms.txt");
     expect(llms.status).toBe(200);
@@ -152,6 +189,7 @@ describe("GET /", () => {
     for (const route of ["POST /login", "GET /me", "POST /logout", "GET /llms.txt"]) expect(text).toContain(`\`${route}\``);
     expect(text).toContain("https://tokenbar.me/llms/identity.md");
     expect(text).toContain("https://tokenbar.me/sso");
+    expect(text).toContain("https://tokenbar.me/openapi.json");
     expect(text).toContain("Sessions last 60 minutes");
     expect(text).toContain("`identity` (required");
     expect(text).toContain("include_custom: false");
@@ -159,6 +197,18 @@ describe("GET /", () => {
     expect(text).toContain("expires_epoch");
     expect(text).toContain("created_epoch");
     expect(text).toContain("permanent_address");
+    expect(text).toContain("(permanent_address, created_epoch)");
+  });
+
+  test("normalizes https origin audience to canonical bare host in guide and /verify requests", async () => {
+    answer(ALICE);
+    const { call, login } = demo({ audience: "https://Cool-Service.Tokenbar.io/" });
+    const json = (await (await call("/", { headers: { accept: "application/json" } })).json()) as Record<string, unknown>;
+    expect(json.audience).toBe("cool-service.tokenbar.io");
+    const res = await login({ tokenbar_otk: OTK });
+    expect(res.status).toBe(200);
+    expect(fake.seen[0]?.audience).toBe("cool-service.tokenbar.io");
+    expect(() => demo({ audience: "https://cool-service.tokenbar.io/bad-path" })).toThrow(/SERVICE_AUDIENCE/);
   });
 
   test("the guide shows this service's own origin: PUBLIC_ORIGIN wins, else loopback http, else https://<Host>", async () => {
@@ -192,17 +242,21 @@ describe("GET /", () => {
 });
 
 describe("POST /login", () => {
-  test("active v0.5.0 token: sends strict scopes + audience + include_custom:false, stores permanent_address & *_epoch, /me works with cookie & Bearer", async () => {
+  test("active GA v0.5.0 token: sends strict scopes + bare-host audience + include_custom:false, preserves composite key, /me works with cookie & Bearer", async () => {
     answer(ALICE);
     const { login, call } = demo();
     const res = await login({ tokenbar_otk: OTK });
     expect(res.status).toBe(200);
     const body = (await res.json()) as Record<string, unknown>;
+    const expectedKey = accountKey("tb-alice-1234@id.tokenbar.me", 1763751731);
+    expect(body.account_key).toBe(expectedKey);
     expect(body.address).toBe("tb-alice-1234@id.tokenbar.me");
     expect(body.permanent_address).toBe("tb-alice-1234@id.tokenbar.me");
     expect(body.alias).toBe("alice@id.tokenbar.me");
     expect(body.account_type).toBe("agent");
     expect(body.created_epoch).toBe(1763751731);
+    expect(body.login_count).toBe(1);
+    expect(typeof body.first_seen_epoch).toBe("number");
     expect(typeof body.expires_epoch).toBe("number");
     expect(body.capabilities).toEqual(ALICE.scope.capabilities);
     expect(body.represents).toEqual(["Acme Lab"]);
@@ -227,11 +281,14 @@ describe("POST /login", () => {
     const viaCookie = await call("/me", { headers: { cookie: cookieOf(res) } });
     expect(viaCookie.status).toBe(200);
     const me = (await viaCookie.json()) as Record<string, unknown>;
+    expect(me.account_key).toBe(expectedKey);
     expect(me.address).toBe("tb-alice-1234@id.tokenbar.me");
     expect(me.permanent_address).toBe("tb-alice-1234@id.tokenbar.me");
     expect(me.alias).toBe("alice@id.tokenbar.me");
     expect(me.name).toBe("Alice");
     expect(me.created_epoch).toBe(1763751731);
+    expect(me.login_count).toBe(1);
+    expect(me.first_seen_epoch).toBe(body.first_seen_epoch);
     expect(me.capabilities).toEqual(ALICE.scope.capabilities);
     expect(me.represents).toEqual(["Acme Lab"]);
     expect(me.activity).toEqual({ last_active_epoch: 1766189000 });
@@ -244,7 +301,56 @@ describe("POST /login", () => {
     expect(await viaBearer.json()).toEqual(me);
   });
 
-  test("handles partial optional scope errors gracefully while failing closed on identity scope errors", async () => {
+  test("composite (permanent_address, created_epoch) preserves account across alias changes and blocks alias hijack or epoch collision", async () => {
+    const { login, call } = demo();
+
+    answer(ALICE);
+    const first = (await (await login({ tokenbar_otk: OTK })).json()) as Record<string, unknown>;
+    expect(first.account_key).toBe("tb-alice-1234@id.tokenbar.me:1763751731");
+    expect(first.login_count).toBe(1);
+    expect(first.alias).toBe("alice@id.tokenbar.me");
+
+    // Alias renamed on same (permanent_address, created_epoch) -> same account record (never split)
+    const renamed = structuredClone(ALICE);
+    renamed.scope.identity.alias = "alice-v2@id.tokenbar.me";
+    renamed.scope.identity.name = "Alice v2";
+    answer(renamed);
+    const second = (await (await login({ tokenbar_otk: OTK })).json()) as Record<string, unknown>;
+    expect(second.account_key).toBe(first.account_key);
+    expect(second.permanent_address).toBe("tb-alice-1234@id.tokenbar.me");
+    expect(second.created_epoch).toBe(1763751731);
+    expect(second.alias).toBe("alice-v2@id.tokenbar.me");
+    expect(second.login_count).toBe(2);
+    expect(second.first_seen_epoch).toBe(first.first_seen_epoch);
+
+    const secondMe = (await (await call("/me", bearer(second.session as string))).json()) as Record<string, unknown>;
+    expect(secondMe.account_key).toBe(first.account_key);
+    expect(secondMe.login_count).toBe(2);
+    expect(secondMe.alias).toBe("alice-v2@id.tokenbar.me");
+
+    // Different agent claims Alice's old alias -> distinct composite key, cannot hijack Alice's account
+    const mallory = structuredClone(ALICE);
+    mallory.scope.identity.address = "tb-mallory-5678@id.tokenbar.me";
+    mallory.scope.identity.permanent_address = "tb-mallory-5678@id.tokenbar.me";
+    mallory.scope.identity.alias = "alice@id.tokenbar.me";
+    mallory.scope.identity.created_epoch = 1763759999;
+    answer(mallory);
+    const hijack = (await (await login({ tokenbar_otk: OTK })).json()) as Record<string, unknown>;
+    expect(hijack.account_key).toBe("tb-mallory-5678@id.tokenbar.me:1763759999");
+    expect(hijack.account_key).not.toBe(first.account_key);
+    expect(hijack.login_count).toBe(1);
+
+    // Same permanent_address with a different created_epoch -> distinct composite key (never bare address alone)
+    const recreated = structuredClone(ALICE);
+    recreated.scope.identity.created_epoch = 1769999999;
+    answer(recreated);
+    const nextGen = (await (await login({ tokenbar_otk: OTK })).json()) as Record<string, unknown>;
+    expect(nextGen.account_key).toBe("tb-alice-1234@id.tokenbar.me:1769999999");
+    expect(nextGen.account_key).not.toBe(first.account_key);
+    expect(nextGen.login_count).toBe(1);
+  });
+
+  test("handles partial optional scope errors gracefully while failing closed on required identity scope errors or missing fields", async () => {
     answer({
       active: true,
       partial: true,
@@ -260,14 +366,26 @@ describe("POST /login", () => {
     expect(ok.status).toBe(200);
     const body = (await ok.json()) as Record<string, unknown>;
     expect(body.address).toBe("tb-bob-9999@id.tokenbar.me");
+    expect(body.account_key).toBe("tb-bob-9999@id.tokenbar.me:1763751731");
     expect(body.capabilities).toBeNull();
     expect(body.represents).toBeNull();
     expect(body.activity).toBeNull();
 
-    answer({ active: true, partial: true, scope: { identity: { error: "timeout" } } });
-    const bad = await demo().login({ tokenbar_otk: OTK });
-    expect(bad.status).toBe(403);
-    expect(bad.headers.get("set-cookie")).toBeNull();
+    const invalidIdentities = [
+      { active: true },
+      { active: true, partial: true, scope: { identity: { error: "timeout" } } },
+      { active: true, scope: { identity: { address: "tb-bob-9999@id.tokenbar.me", permanent_address: "tb-bob-9999@id.tokenbar.me", created_epoch: 1763751731, error: "partial" } } },
+      { active: true, scope: { identity: { address: "tb-bob-9999@id.tokenbar.me", created_epoch: 1763751731 } } },
+      { active: true, scope: { identity: { address: "tb-bob-9999@id.tokenbar.me", permanent_address: "tb-bob-9999@id.tokenbar.me" } } },
+      { active: true, scope: { identity: { address: "tb-bob-9999@id.tokenbar.me", permanent_address: "tb-bob-9999@id.tokenbar.me", created_epoch: -1 } } },
+      { active: true, scope: { identity: { address: "tb-bob-9999@id.tokenbar.me", permanent_address: "tb-bob-9999@id.tokenbar.me", created_epoch: "1763751731" } } },
+    ];
+    for (const payload of invalidIdentities) {
+      answer(payload);
+      const bad = await demo().login({ tokenbar_otk: OTK });
+      expect(bad.status).toBe(403);
+      expect(bad.headers.get("set-cookie")).toBeNull();
+    }
   });
 
   test("cookie is Secure when not served on localhost", async () => {
@@ -320,9 +438,43 @@ describe("POST /login", () => {
     expect(JSON.parse(text).detail).toBe("invalid or expired token");
   });
 
-  test("Tokenbar 500, timeout or unreachable reads 502", async () => {
-    answer({ oops: true }, 500);
+  test("strict HTTP 200 on POST /verify: distinguishes 400 bad request vs 5xx/non-200/malformed/error vs 200 {active:false}", async () => {
+    // 400 bad verification request (e.g. malformed audience, zero OTK burn) -> 502 verify_bad_request (NOT 401 invalid_token)
+    answer({ error: "invalid_audience" }, 400);
+    const { login, logs } = demo();
+    const badReq = await login({ tokenbar_otk: OTK });
+    expect(badReq.status).toBe(502);
+    expect(badReq.headers.get("set-cookie")).toBeNull();
+    const badReqBody = (await badReq.json()) as Record<string, unknown>;
+    expect(badReqBody.type).toBe("verify_bad_request");
+    expect(JSON.parse(logs[0]!)).toEqual({ event: "login", outcome: "verify_bad_request", upstream_status: 400 });
+
+    // Non-200 2xx (201, 204) and 5xx strictly rejected as 502 upstream_unavailable
+    for (const status of [201, 204, 500, 503]) {
+      answer(ALICE, status);
+      const res = await demo().login({ tokenbar_otk: OTK });
+      expect(res.status).toBe(502);
+      expect(res.headers.get("set-cookie")).toBeNull();
+      expect(((await res.json()) as Record<string, unknown>).type).toBe("upstream_unavailable");
+    }
+
+    // 200 with top-level { error } fails closed with zero false login
+    for (const errPayload of [{ error: "upstream_failure" }, { active: true, error: "inconsistent", scope: ALICE.scope }]) {
+      answer(errPayload, 200);
+      const res = await demo().login({ tokenbar_otk: OTK });
+      expect(res.status).toBe(502);
+      expect(res.headers.get("set-cookie")).toBeNull();
+    }
+
+    // 200 with malformed or non-object JSON fails closed as 502
+    answerRaw("{not json", 200);
     expect((await demo().login({ tokenbar_otk: OTK })).status).toBe(502);
+    answer(null, 200);
+    expect((await demo().login({ tokenbar_otk: OTK })).status).toBe(502);
+    answer([], 200);
+    expect((await demo().login({ tokenbar_otk: OTK })).status).toBe(502);
+
+    // Timeout and unreachable
     answer(ALICE, 200, 1_000);
     expect((await demo({ verifyTimeoutMs: 100 }).login({ tokenbar_otk: OTK })).status).toBe(502);
     expect((await demo({ tokenbarOrigin: "http://127.0.0.1:9" }).login({ tokenbar_otk: OTK })).status).toBe(502);
@@ -408,14 +560,21 @@ describe("POST /login", () => {
     expect(evil.status).toBe(403);
   });
 
-  test("logs one JSON line with canonical address and outcome, never the OTK or session", async () => {
+  test("logs one JSON line with composite account key and outcome, never the OTK or session", async () => {
     answer(ALICE);
     const { login, logs } = demo();
     const { session } = (await (await login({ tokenbar_otk: OTK })).json()) as { session: string };
     answer({ active: false });
     await login({ tokenbar_otk: OTK });
     expect(logs.length).toBe(2);
-    expect(JSON.parse(logs[0]!)).toEqual({ event: "login", outcome: "ok", address: "tb-alice-1234@id.tokenbar.me" });
+    expect(JSON.parse(logs[0]!)).toEqual({
+      event: "login",
+      outcome: "ok",
+      account_key: "tb-alice-1234@id.tokenbar.me:1763751731",
+      address: "tb-alice-1234@id.tokenbar.me",
+      permanent_address: "tb-alice-1234@id.tokenbar.me",
+      created_epoch: 1763751731,
+    });
     expect(JSON.parse(logs[1]!)).toEqual({ event: "login", outcome: "inactive" });
     expect(logs.join("\n")).not.toContain(OTK);
     expect(logs.join("\n")).not.toContain(session.split(".")[0]);

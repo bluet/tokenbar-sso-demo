@@ -1,6 +1,6 @@
 // Live leg against a real Tokenbar. Skipped unless TOKENBAR_LIVE_ORIGIN is set; registers ONE fresh agent per run.
 import { describe, expect, test } from "bun:test";
-import { createApp } from "../src/app.ts";
+import { accountKey, createApp } from "../src/app.ts";
 import { parseOrigin } from "../src/config.ts";
 
 const LIVE = process.env.TOKENBAR_LIVE_ORIGIN;
@@ -43,11 +43,16 @@ describe.skipIf(!LIVE)("live Tokenbar", () => {
     expect(session.permanent_address).toBe(address);
     expect(session.account_type).toBe("agent");
     expect(typeof session.created_epoch).toBe("number");
+    expect(session.account_key).toBe(accountKey(address, session.created_epoch));
+    expect(session.login_count).toBe(1);
     expect(typeof session.expires_epoch).toBe("number");
     expect(session.capabilities.skills[0].id).toBe("sso-demo");
     const me = await app.request("http://localhost/me", { headers: { authorization: `Bearer ${session.session}` } });
     const meJson = (await me.json()) as Record<string, any>;
     expect(meJson.address).toBe(address);
+    expect(meJson.permanent_address).toBe(address);
+    expect(meJson.created_epoch).toBe(session.created_epoch);
+    expect(meJson.account_key).toBe(session.account_key);
     expect(typeof meJson.verified_epoch).toBe("number");
 
     expect((await signIn()).status).toBe(401); // single use: the replay reads active:false
