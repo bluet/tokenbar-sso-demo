@@ -13,7 +13,7 @@ export interface Config {
   log: (line: string) => void;
 }
 
-const EXAMPLE_AUDIENCE = "cool-service.example.com";
+const DEFAULT_AUDIENCE = "cool-service.tokenbar.io";
 const DNS_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const isLoopbackHost = (hostname: string) => hostname === "localhost" || hostname === "127.0.0.1";
 
@@ -68,11 +68,20 @@ export function parseAudience(raw: string, name = "SERVICE_AUDIENCE"): string {
   return url.host;
 }
 
-/** A non-example, non-loopback bare-host audience doubles as the default HTTPS public origin. */
+/** A non-loopback bare-host audience doubles as the default HTTPS public origin when explicitly configured. */
 function audienceOrigin(audience: string): string | null {
-  if (audience === EXAMPLE_AUDIENCE) return null;
   const url = new URL(`https://${audience}`);
   return isLoopbackHost(url.hostname) ? null : url.origin;
+}
+
+/** Derives a default bare-host audience from an explicit PUBLIC_ORIGIN when possible, falling back to DEFAULT_AUDIENCE. */
+function defaultAudience(publicOrigin: string | null): string {
+  if (!publicOrigin) return DEFAULT_AUDIENCE;
+  try {
+    return parseAudience(publicOrigin, "PUBLIC_ORIGIN");
+  } catch {
+    return DEFAULT_AUDIENCE;
+  }
 }
 
 /** Decodes a hex or base64 secret; throws unless it yields at least 32 bytes. */
@@ -92,12 +101,14 @@ export function decodeSecret(text: string): Uint8Array<ArrayBuffer> {
 export async function loadConfig(env: Record<string, string | undefined>): Promise<{ config: Config; ephemeral: boolean }> {
   const port = Number(env.PORT ?? 3200);
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error("PORT must be an integer between 0 and 65535");
-  const audience = env.SERVICE_AUDIENCE === undefined ? EXAMPLE_AUDIENCE : parseAudience(env.SERVICE_AUDIENCE);
+  const explicitPublicOrigin = env.PUBLIC_ORIGIN ? parseOrigin(env.PUBLIC_ORIGIN, "PUBLIC_ORIGIN") : null;
+  const hasExplicitAudience = env.SERVICE_AUDIENCE !== undefined;
+  const audience = hasExplicitAudience ? parseAudience(env.SERVICE_AUDIENCE!) : defaultAudience(explicitPublicOrigin);
   const file = env.SESSION_SECRET_FILE;
   const config: Config = {
     tokenbarOrigin: parseOrigin(env.TOKENBAR_ORIGIN ?? "https://tokenbar.me"),
     audience,
-    publicOrigin: env.PUBLIC_ORIGIN ? parseOrigin(env.PUBLIC_ORIGIN, "PUBLIC_ORIGIN") : audienceOrigin(audience),
+    publicOrigin: explicitPublicOrigin ?? (hasExplicitAudience ? audienceOrigin(audience) : null),
     port,
     secret: file ? decodeSecret(await Bun.file(file).text()) : crypto.getRandomValues(new Uint8Array(32)),
     trustProxy: env.TRUST_PROXY === "1",

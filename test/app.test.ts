@@ -2,9 +2,9 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { Hono } from "hono";
 import { accountKey, createApp, discoverSso, VERIFY_SCOPES } from "../src/app.ts";
-import type { Config } from "../src/config.ts";
+import { loadConfig, type Config } from "../src/config.ts";
 
-const AUD = "cool-service.example.com";
+const AUD = "cool-service.tokenbar.io";
 const OTK = "tbo_FAKEfakeFAKEfakeFAKEfakeFAKEfake";
 const ALICE = {
   active: true,
@@ -175,7 +175,42 @@ describe("GET /", () => {
     expect(htmlText).toContain('<form method="post" action="/login">');
     expect(htmlText).toContain("/.well-known/tokenbar-sso.json");
     expect(htmlText).toContain("https://tokenbar.me/openapi.json");
+    expect(htmlText).toContain(`<code>${AUD}</code>`);
+    expect(htmlText).toContain("<code>otk</code>");
+    expect(htmlText).toContain("<code>session</code>");
+    expect(htmlText).toContain("<code>expires_epoch</code>");
+    expect(htmlText).toContain("<code>POST /verify</code>");
+    expect(htmlText).toContain("<code>(permanent_address, created_epoch)</code>");
+    expect(htmlText).toContain("<code>200 {&quot;active&quot;: false}</code>");
+    expect(htmlText).not.toContain("`");
+    expect(htmlText).not.toContain("cool-service.example.com");
     expect(htmlText).not.toContain("pre-GA");
+    expect(mdText).not.toContain("cool-service.example.com");
+  });
+
+  test("loadConfig default and PUBLIC_ORIGIN-derived audience stay consistent across homepage, /llms.txt, and /verify", async () => {
+    answer(ALICE);
+    const defCfg = (await loadConfig({ TOKENBAR_ORIGIN: origin })).config;
+    const defApp = createApp({ ...defCfg, verifyTimeoutMs: 300, log: () => {} });
+    const defLlms = await (await defApp.request("http://cool-service.tokenbar.io/llms.txt")).text();
+    const defHtml = await (await defApp.request("http://cool-service.tokenbar.io/", { headers: { accept: "text/html" } })).text();
+    expect(defLlms).toContain('"audience": "cool-service.tokenbar.io"');
+    expect(defLlms).not.toContain("cool-service.example.com");
+    expect(defHtml).toContain("<code>cool-service.tokenbar.io</code>");
+    expect(defHtml).toContain("&quot;audience&quot;: &quot;cool-service.tokenbar.io&quot;");
+    expect(defHtml).not.toContain("`");
+    expect(defHtml).not.toContain("cool-service.example.com");
+    expect((await defApp.request("http://cool-service.tokenbar.io/login", { method: "POST", headers: JSON_TYPE, body: JSON.stringify({ tokenbar_otk: OTK }) })).status).toBe(200);
+    expect(fake.seen[0]?.audience).toBe("cool-service.tokenbar.io");
+
+    answer(ALICE);
+    const pubCfg = (await loadConfig({ TOKENBAR_ORIGIN: origin, PUBLIC_ORIGIN: "https://sso.example.org" })).config;
+    const pubApp = createApp({ ...pubCfg, verifyTimeoutMs: 300, log: () => {} });
+    const pubLlms = await (await pubApp.request("http://10.0.0.5:3200/llms.txt")).text();
+    expect(pubLlms).toContain('"audience": "sso.example.org"');
+    expect(pubLlms).toContain('"https://sso.example.org/login"');
+    expect((await pubApp.request("http://10.0.0.5:3200/login", { method: "POST", headers: JSON_TYPE, body: JSON.stringify({ tokenbar_otk: OTK }) })).status).toBe(200);
+    expect(fake.seen[0]?.audience).toBe("sso.example.org");
   });
 
   test("GET /llms.txt is the very same markdown guide, with every error status and GA v0.5.0 rules", async () => {
@@ -214,7 +249,7 @@ describe("GET /", () => {
   test("the guide shows this service's own origin: PUBLIC_ORIGIN wins, else loopback http, else https://<Host>", async () => {
     const md = async (base: string, publicOrigin: string | null = null) => (await demo({ publicOrigin }).call("/llms.txt", {}, base)).text();
     expect(await md("http://localhost:3200")).toContain('"http://localhost:3200/login"');
-    expect(await md("http://cool-service.example.com")).toContain('"https://cool-service.example.com/login"'); // TLS ends at the proxy
+    expect(await md("http://cool-service.tokenbar.io")).toContain('"https://cool-service.tokenbar.io/login"'); // TLS ends at the proxy
     expect(await md("http://10.0.0.5:3200", "https://sso.example.org")).toContain('"https://sso.example.org/login"');
     expect(await md("http://localhost:3200", "https://sso.example.org")).toContain('"https://sso.example.org/login"');
   });
@@ -390,7 +425,7 @@ describe("POST /login", () => {
 
   test("cookie is Secure when not served on localhost", async () => {
     answer(ALICE);
-    const res = await demo().login({ tokenbar_otk: OTK }, "https://cool-service.example.com");
+    const res = await demo().login({ tokenbar_otk: OTK }, "https://cool-service.tokenbar.io");
     expect(res.headers.get("set-cookie")).toMatch(/Secure/);
   });
 

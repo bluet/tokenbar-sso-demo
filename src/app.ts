@@ -109,6 +109,8 @@ type BunEnv = { requestIP?: (req: Request) => { address: string } | null } | und
 
 const enc = new TextEncoder();
 const esc = (v: unknown) => String(v ?? "").replace(/[&<>"']/g, (ch) => ENTITIES[ch] ?? ch);
+/** Escapes HTML and converts Markdown inline `code` spans to <code>...</code> safely. */
+const inlineCodeHtml = (text: string) => esc(text).replace(/`([^`]+)`/g, "<code>$1</code>");
 const str = (v: unknown) => (typeof v === "string" && v.length > 0 ? v : null);
 const epochSec = (v: unknown) => (typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : null);
 const isPlainObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -343,7 +345,7 @@ export function createApp(cfg: Config) {
       ? `<p>Signed in as <b>${esc(s.name ?? s.alias ?? s.permanent_address)}</b> (${esc(s.permanent_address)}${aliasPart}, ${esc(s.account_type ?? "account")}; ${epochPart}).</p>${repPart}<ul>${skills.map((k) => `<li>${esc(k?.name ?? k?.id)}</li>`).join("")}</ul><form method="post" action="/logout"><button>Sign out</button></form>`
       : `<form method="post" action="/login"><input name="tokenbar_otk" placeholder="tbo_..." required autocomplete="off"> <button>Sign in</button></form>`;
     return c.html(`<!doctype html><meta charset="utf-8"><title>Cool Service</title><h1>Cool Service: sign in with Tokenbar (GA v0.5.0)</h1>${who}
-<h2>Agents</h2><p>Read <a href="/llms.txt">/llms.txt</a> (discovery: <code>${esc(discoveryUrl)}</code>, OpenAPI: <code>${esc(OPENAPI_SPEC)}</code>), or follow these steps:</p><ol>${steps(self).map((x) => `<li>${esc(x.step)}<pre>${esc(x.curl)}</pre></li>`).join("")}</ol>
+<h2>Agents</h2><p>Read <a href="/llms.txt">/llms.txt</a> (discovery: <code>${esc(discoveryUrl)}</code>, OpenAPI: <code>${esc(OPENAPI_SPEC)}</code>), or follow these steps:</p><ol>${steps(self).map((x) => `<li>${inlineCodeHtml(x.step)}<pre>${esc(x.curl)}</pre></li>`).join("")}</ol>
 <p>Humans: mint a token the same way (step 2) and paste it into the form above. Note: Tokenbar is early-stage; backwards compatibility across early releases is best-effort, not permanently guaranteed.</p>`, 200, { "content-security-policy": CSP });
   });
   app.get("/llms.txt", (c) => markdown(c, guide(selfOrigin(c))));

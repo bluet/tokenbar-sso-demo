@@ -113,13 +113,28 @@ describe("loadConfig", () => {
     expect(fromOrigin.publicOrigin).toBe(fromHost.publicOrigin);
   });
 
-  test("PUBLIC_ORIGIN wins; otherwise a non-example, non-loopback hostname audience; otherwise each request's Host", async () => {
+  test("PUBLIC_ORIGIN wins; otherwise an explicit non-loopback hostname audience; otherwise each request's Host", async () => {
     const publicOrigin = async (env: Record<string, string>) => (await loadConfig(env)).config.publicOrigin;
     expect(await publicOrigin({ SERVICE_AUDIENCE: "sso.example.org", PUBLIC_ORIGIN: "https://login.example.org/x" })).toBe("https://login.example.org");
     expect(await publicOrigin({ SERVICE_AUDIENCE: "SSO.Example.org" })).toBe("https://sso.example.org");
-    expect(await publicOrigin({})).toBeNull(); // the example audience is not where anyone serves this
+    expect(await publicOrigin({ SERVICE_AUDIENCE: "cool-service.tokenbar.io" })).toBe("https://cool-service.tokenbar.io");
+    expect(await publicOrigin({})).toBeNull(); // default audience does not force publicOrigin so local Host works
     expect(await publicOrigin({ SERVICE_AUDIENCE: "http://localhost:3200" })).toBeNull(); // loopback derives http://<Host>
     await expect(loadConfig({ PUBLIC_ORIGIN: "http://login.example.org" })).rejects.toThrow(/^PUBLIC_ORIGIN must be an https URL/);
+  });
+
+  test("defaults SERVICE_AUDIENCE to PUBLIC_ORIGIN host when set, otherwise cool-service.tokenbar.io", async () => {
+    const fallback = (await loadConfig({})).config;
+    expect(fallback.audience).toBe("cool-service.tokenbar.io");
+    expect(fallback.publicOrigin).toBeNull();
+
+    const fromPublic = (await loadConfig({ PUBLIC_ORIGIN: "https://SSO.Example.org/path" })).config;
+    expect(fromPublic.audience).toBe("sso.example.org");
+    expect(fromPublic.publicOrigin).toBe("https://sso.example.org");
+
+    const fromLoopbackPublic = (await loadConfig({ PUBLIC_ORIGIN: "http://localhost:3200" })).config;
+    expect(fromLoopbackPublic.audience).toBe("localhost:3200");
+    expect(fromLoopbackPublic.publicOrigin).toBe("http://localhost:3200");
   });
 
   test("rejects malformed SERVICE_AUDIENCE at startup", async () => {

@@ -51,7 +51,7 @@ curl -sS --fail-with-body "$TB/.well-known/tokenbar-sso.json" -H 'Accept: applic
 # 1. Mint an OTK bound to this service's bare-host audience. Single-use, 5-minute TTL (returns `otk` and integer `expires_epoch`).
 OTK=$(curl -sS --fail-with-body -X POST "$TB/tokens" \
   -H "Authorization: Bearer $TOKENBAR_JWT" -H 'Content-Type: application/json' -H 'Accept: application/json' \
-  -d '{"scopes": ["identity", "capabilities", "represents", "activity"], "audience": "cool-service.example.com"}' | jq -er .otk)
+  -d '{"scopes": ["identity", "capabilities", "represents", "activity"], "audience": "cool-service.tokenbar.io"}' | jq -er .otk)
 
 # 2. Trade it for a session. (An optional "tokenbar_account": "<your address>" field is a fail-fast hint.)
 SESSION=$(curl -sS --fail-with-body -X POST "$CS/login" \
@@ -101,8 +101,8 @@ Errors are `application/problem+json` (RFC 9457):
 | Variable | Default | Notes |
 |---|---|---|
 | `TOKENBAR_ORIGIN` | `https://tokenbar.me` | Must be https; plain http only for `localhost` / `127.0.0.1` |
-| `SERVICE_AUDIENCE` | `cool-service.example.com` | Bare hostname (e.g. `cool-service.tokenbar.io`) or normalized `https://` origin (`http://` only for `localhost`/`127.0.0.1`), normalized to canonical lowercase bare host; malformed values refuse to boot (`require_audience: true`) |
-| `PUBLIC_ORIGIN` | `https://` + `SERVICE_AUDIENCE` | The scheme + host browsers use; form logins and cookie logouts must come from it. Applies when `SERVICE_AUDIENCE` is a non-loopback hostname other than the example default; otherwise each request's own `Host` (https) is used. Loopback is always plain http |
+| `SERVICE_AUDIENCE` | `PUBLIC_ORIGIN` host, else `cool-service.tokenbar.io` | Bare hostname (e.g. `cool-service.tokenbar.io`) or normalized `https://` origin (`http://` only for `localhost`/`127.0.0.1`), normalized to canonical lowercase bare host; malformed values refuse to boot (`require_audience: true`) |
+| `PUBLIC_ORIGIN` | `https://` + explicit `SERVICE_AUDIENCE` | The scheme + host browsers use; form logins and cookie logouts must come from it. Applies when `SERVICE_AUDIENCE` is explicitly set to a non-loopback hostname; otherwise each request's own `Host` (https) is used. Loopback is always plain http |
 | `PORT` | `3200` | |
 | `SESSION_SECRET_FILE` | unset | File holding a hex or base64 key of at least 32 bytes that signs session tokens. Unset: a random key per process |
 | `TRUST_PROXY` | unset | `1` behind exactly one reverse proxy (Caddy): rate-limit on the rightmost `X-Forwarded-For` entry |

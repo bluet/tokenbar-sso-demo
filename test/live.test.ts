@@ -4,7 +4,7 @@ import { accountKey, createApp } from "../src/app.ts";
 import { parseOrigin } from "../src/config.ts";
 
 const LIVE = process.env.TOKENBAR_LIVE_ORIGIN;
-const AUD = "cool-service.example.com";
+const AUD = "cool-service.tokenbar.io";
 
 describe.skipIf(!LIVE)("live Tokenbar", () => {
   test("register, mint an OTK for this audience, sign in, replay is refused", async () => {
