@@ -5,11 +5,11 @@
     "": {
       "name": "tokenbar-sso-demo",
       "dependencies": {
-        "hono": "5.0.2",
+        "hono": "5.0.3",
       },
     },
   },
   "packages": {
-    "hono": ["hono@5.0.2", "", {}, "sha512-vaAqPgcBs82Oe037YZbFX8gzufCZ6iUQWuRRbAdOI1Gw2CWXaJ0Ytdi0BAFyiKfMn6t7HimkOWtpldE9ne547w=="],
+    "hono": ["hono@5.0.3", "", {}, "sha512-2xMH6gh8+aX9cAOtx+IflNZIwEHP5tvs7ENACWW07kyAIAdSqKl3XkfcTvZLfIgmAuPvhOSVcCW6toMOMpHANw=="],
   }
 }
