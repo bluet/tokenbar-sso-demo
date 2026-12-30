@@ -1,0 +1,12 @@
+name: Lapisa Mode B Dependency Review
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  lapisa-mode-b:
+    uses: lapisa-io/lapisa-action/.github/workflows/review.yml@098cbff9d37fc0fdf120baf1dc2339ee46dd1621
