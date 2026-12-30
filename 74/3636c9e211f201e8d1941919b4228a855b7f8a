@@ -1,0 +1,14 @@
+.github/workflows/lapisa-mode-b.yml
+  h_093079bc0942b8 11-35,37-39
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "743636c9e211f201e8d1941919b4228a855b7f8a",
+  "prompts": {},
+  "humans": {
+    "h_093079bc0942b8": {
+      "author": "BlueT - Matthew Lien - 練喆明 <BlueT@BlueT.org>"
+    }
+  }
+}
