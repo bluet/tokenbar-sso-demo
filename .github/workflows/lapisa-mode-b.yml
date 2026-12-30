@@ -8,37 +8,8 @@ permissions:
   id-token: write
 
 jobs:
-  oidc-probe:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - name: Check OIDC URL shape and response status
-        shell: bash
-        run: |
-          python3 -I - <<'PY'
-          import os, urllib.parse, urllib.request, urllib.error
-          u = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL", "")
-          t = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "")
-          p = urllib.parse.urlsplit(u)
-          print("has_url=", bool(u), "has_tok=", bool(t), "has_query=", bool(p.query), "query_keys=", list(urllib.parse.parse_qs(p.query).keys()))
-          sep = "&" if "?" in u else "?"
-          target = f"{u}{sep}audience={urllib.parse.quote('https://oracle.lapisa.io', safe='')}"
-          req = urllib.request.Request(target, headers={"Authorization": f"bearer {t}", "Accept": "application/json; api-version=2.0"})
-          try:
-              with urllib.request.urlopen(req, timeout=15) as r:
-                  print("python_urllib_status=", r.status, "len=", len(r.read()))
-          except urllib.error.HTTPError as e:
-              print("python_urllib_error=", e.code, e.read().decode("utf-8", "ignore")[:300])
-          PY
-          echo "=== TEST A: curl -K without Accept ==="
-          curl --silent --show-error --no-location -w "\nHTTP_CODE=%{http_code}\n" -K <(printf 'header = "Authorization: bearer %s"\n' "${ACTIONS_ID_TOKEN_REQUEST_TOKEN}") "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=https%3A%2F%2Foracle.lapisa.io" | sed 's/"value":"[^"]*"/"value":"<redacted>"/'
-          echo "=== TEST B: curl -K WITH Accept: application/json; api-version=2.0 ==="
-          curl --silent --show-error --no-location -w "\nHTTP_CODE=%{http_code}\n" -H "Accept: application/json; api-version=2.0" -K <(printf 'header = "Authorization: bearer %s"\n' "${ACTIONS_ID_TOKEN_REQUEST_TOKEN}") "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=https%3A%2F%2Foracle.lapisa.io" | sed 's/"value":"[^"]*"/"value":"<redacted>"/'
-
   lapisa-mode-b:
     permissions:
       contents: read
       id-token: write
-    uses: lapisa-io/lapisa-action/.github/workflows/review.yml@098cbff9d37fc0fdf120baf1dc2339ee46dd1621
+    uses: lapisa-io/lapisa-action/.github/workflows/review.yml@2a72c0e78a55f67c31fb3862f82f5186bb92773a
